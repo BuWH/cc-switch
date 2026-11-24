@@ -1165,7 +1165,7 @@ fn opencode_desktop_sidecar_needs_the_gui_layout() {
 }
 #[test]
 fn omp_search_paths_include_the_bun_global_bin() {
-    let home = dirs::home_dir().expect("home should resolve");
+    let home = crate::config::get_home_dir();
     let bun_bin = home.join(".bun").join("bin");
     assert_eq!(build_tool_search_paths("omp").first(), Some(&bun_bin));
     let mut inherited = IndexSet::new();

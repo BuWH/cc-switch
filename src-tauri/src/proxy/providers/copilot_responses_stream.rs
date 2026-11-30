@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use futures::stream::{Stream, StreamExt};
 use serde_json::Value;
 
-use crate::proxy::{hyper_client::MAX_RESPONSE_BODY_BYTES, sse::strip_sse_field};
+use crate::proxy::sse::{strip_sse_field, MAX_SSE_EVENT_BYTES};
 
 #[derive(Default)]
 struct ResponseIds {
@@ -156,10 +156,14 @@ pub(crate) fn normalize_copilot_responses_stream(
                 Ok(bytes) => {
                     buffer.extend_from_slice(&bytes);
                     while let Some(end) = frame_end(&buffer) {
+                        if end > MAX_SSE_EVENT_BYTES {
+                            yield Err(std::io::Error::other("Copilot Responses SSE event exceeded the event limit"));
+                            return;
+                        }
                         yield Ok(ids.rewrite_frame(buffer.split_to(end).freeze()));
                     }
-                    if buffer.len() > MAX_RESPONSE_BODY_BYTES {
-                        yield Err(std::io::Error::other("Copilot Responses SSE event exceeded the response body limit"));
+                    if buffer.len() > MAX_SSE_EVENT_BYTES {
+                        yield Err(std::io::Error::other("Copilot Responses SSE event exceeded the event limit"));
                         return;
                     }
                 }
@@ -206,6 +210,21 @@ mod tests {
             .await
             .unwrap()
             .concat()
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_complete_and_incomplete_events() {
+        for complete in [false, true] {
+            let mut event = vec![b'x'; MAX_SSE_EVENT_BYTES + 1];
+            if complete {
+                event.extend_from_slice(b"\n\n");
+            }
+            let result =
+                normalize_copilot_responses_stream(futures::stream::iter([Ok(Bytes::from(event))]))
+                    .try_collect::<Vec<_>>()
+                    .await;
+            assert!(result.is_err());
+        }
     }
 
     fn rotating_message_events() -> Vec<Value> {

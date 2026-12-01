@@ -344,6 +344,103 @@ async fn copilot_connect_retry_respects_auto_deadline() {
 }
 
 #[tokio::test]
+async fn codex_copilot_forwards_namespaced_model_using_account_catalog() {
+    use axum::{routing, Json, Router};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let app = Router::new()
+        .route(
+            "/copilot_internal/v2/token",
+            routing::get(|| async {
+                Json(json!({
+                    "token": "mock-copilot-token",
+                    "expires_at": chrono::Utc::now().timestamp() + 3600
+                }))
+            }),
+        )
+        .route(
+            "/models",
+            routing::get(|| async {
+                Json(json!({"data": [{
+                    "id": "gemini-4-neon", "name": "Gemini 4 Neon", "vendor": "Google",
+                    "model_picker_enabled": true, "supported_endpoints": ["/responses"]
+                }]}))
+            }),
+        )
+        .route(
+            "/responses",
+            routing::post({
+                let seen = seen.clone();
+                move |Json(body): Json<Value>| async move {
+                    seen.lock().await.push(body["model"].clone());
+                    Json(json!({"status": "completed", "output": []}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let auth = CopilotAuthManager::with_mock_server(tmp.path().to_path_buf(), &base).await;
+    let mut forwarder = test_forwarder(Duration::from_secs(5), Duration::from_secs(5));
+    forwarder.test_copilot_auth = Some(Arc::new(RwLock::new(auth)));
+    let mut provider = test_provider_with_type(Some("github_copilot"));
+    provider.settings_config = json!({"base_url": base});
+    forwarder
+        .current_provider_id_at_start
+        .clone_from(&provider.id);
+
+    for (model, format, expected_error) in [
+        ("gemini-4-neon", None, None),
+        ("copilot/gemini-4-neon", None, None),
+        ("copilot/missing-model", None, Some("unavailable")),
+        ("other/gemini-4-neon", None, Some("unavailable")),
+        (
+            "copilot/gemini-4-neon",
+            Some("openai_chat"),
+            Some("does not advertise"),
+        ),
+    ] {
+        provider.meta.as_mut().unwrap().codex_copilot_api_format = format.map(str::to_string);
+        let result = forwarder
+            .forward_with_retry(
+                &AppType::Codex,
+                http::Method::POST,
+                "/v1/responses",
+                wire_body(json!({"model": model, "input": "Hello"})),
+                HeaderMap::new(),
+                Extensions::new(),
+                std::slice::from_ref(&provider),
+            )
+            .await;
+        if let Some(expected) = expected_error {
+            assert!(
+                matches!(result, Err(failure) if matches!(failure.error, ProxyError::ConfigError(ref msg) if msg.contains(expected))),
+                "{model} ({format:?}) should fail with {expected}"
+            );
+        } else {
+            let result = result.unwrap_or_else(|failure| panic!("{model}: {}", failure.error));
+            assert_eq!(result.response.status(), StatusCode::OK);
+            assert_eq!(result.outbound_model.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(
+                result.codex_upstream_format,
+                Some(CodexUpstreamFormat::NativeResponses)
+            );
+        }
+    }
+
+    assert_eq!(
+        *seen.lock().await,
+        vec![json!("gemini-4-neon"), json!("gemini-4-neon")]
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn copilot_auto_forwarding_pairs_model_and_session_and_recovers_from_401s() {
     use crate::proxy::response_processor::create_logged_passthrough_stream_with_terminal_hook;
     use axum::{body::to_bytes, extract::Request, response::IntoResponse, Json};

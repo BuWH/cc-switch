@@ -556,14 +556,19 @@ impl RequestForwarder {
             .meta
             .as_ref()
             .and_then(|meta| meta.managed_account_id_for("github_copilot"));
+        // Codex can send a provider-qualified ID, but the Copilot catalog uses bare IDs.
+        let catalog_model_id = model_id.strip_prefix("copilot/").unwrap_or(model_id);
         let models = copilot_auth
-            .fetch_models_for_request(account_id.as_deref(), model_id)
+            .fetch_models_for_request(account_id.as_deref(), catalog_model_id)
             .await
             .map_err(|error| codex_copilot_lookup_error(model_id, error))?;
         let excluded = temporarily_rejected_copilot_models(&provider.id);
         Ok(
             crate::proxy::providers::copilot_model_map::resolve_model_with_format_excluding(
-                model_id, &models, api_format, &excluded,
+                catalog_model_id,
+                &models,
+                api_format,
+                &excluded,
             ),
         )
     }

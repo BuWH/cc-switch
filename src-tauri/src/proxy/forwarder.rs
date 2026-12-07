@@ -2797,6 +2797,7 @@ impl RequestForwarder {
                         retry_bytes,
                         request_is_streaming,
                         preserve_exact_header_case,
+                        is_copilot,
                         auto_deadline,
                     )
                     .await?;

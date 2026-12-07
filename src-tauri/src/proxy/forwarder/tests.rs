@@ -6651,6 +6651,7 @@ mod system_proxy_quit {
                 b"{}".to_vec(),
                 streaming,
                 false, // preserve_exact_header_case → pooled reqwest path
+                false, // not Copilot
                 None,
             )
             .await

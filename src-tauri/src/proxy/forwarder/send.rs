@@ -70,9 +70,12 @@ impl RequestForwarder {
             log::debug!(
                 "[Forwarder] Using pooled reqwest client (preserve_exact_header_case={preserve_exact_header_case}, socks_proxy={is_socks_proxy})"
             );
-            let request_body = Bytes::from(body_bytes);
+            let body = bytes::Bytes::from(body_bytes);
+            let mut client = client;
+            let mut candidate_generation = None;
+            let mut candidate_attempted = false;
             let mut transport_attempt = 1usize;
-            let reqwest_resp = loop {
+            let response = loop {
                 let now = tokio::time::Instant::now();
                 if effective_deadline.is_some_and(|at| at <= now) {
                     return Err(ProxyError::Timeout(
@@ -81,59 +84,87 @@ impl RequestForwarder {
                 }
                 let mut request = client.request(method.clone(), url);
                 if request_is_streaming {
+                    // reqwest 的 timeout 是整请求超时；流式请求交给 response_processor
+                    // 的首包/静默期超时控制，避免长流被总时长误杀。
+                    // Only bound waiting for response headers here. Once headers arrive the
+                    // stream owns its first-chunk and idle windows; a short total reqwest
+                    // timeout would truncate otherwise healthy long completions.
                     request = request.timeout(std::time::Duration::from_secs(24 * 60 * 60));
                 } else if deadline.is_some() || !self.non_streaming_timeout.is_zero() {
-                    request = request.timeout(
-                        effective_deadline
-                            .map(|at| at.saturating_duration_since(now))
-                            .unwrap_or(timeout),
-                    );
+                    // 有总截止时间时只拿剩余时间，重试不会重新获得完整的 send_timeout
+                    let total = effective_deadline
+                        .map(|at| at.saturating_duration_since(now))
+                        .unwrap_or(timeout);
+                    request = request.timeout(total);
                 }
                 for (key, value) in &headers {
                     request = request.header(key, value);
                 }
-                let send = request.body(request_body.clone()).send();
-                let send_result = if let Some(at) = effective_deadline {
-                    tokio::time::timeout_at(at, send).await.map_err(|_| {
-                        ProxyError::Timeout("Upstream response header deadline elapsed".into())
-                    })?
-                } else {
-                    send.await
-                };
-                match send_result {
-                    Ok(response) => break response,
-                    Err(error)
-                        if should_retry_copilot_connect_error(
-                            is_copilot,
-                            error.is_connect(),
-                            transport_attempt,
-                            self.max_attempts,
-                        ) =>
-                    {
-                        let delay = copilot_connect_retry_delay(transport_attempt);
-                        log::warn!(
-                            "[Copilot] Upstream connection attempt {transport_attempt}/{} failed: {}; retrying in {}ms",
-                            self.max_attempts,
-                            error.without_url(),
-                            delay.as_millis()
-                        );
-                        if let Some(at) = effective_deadline {
-                            tokio::time::timeout_at(at, tokio::time::sleep(delay))
-                                .await
-                                .map_err(|_| {
-                                    ProxyError::Timeout(
-                                        "Upstream response header deadline elapsed".into(),
-                                    )
-                                })?;
-                        } else {
-                            tokio::time::sleep(delay).await;
-                        }
-                        transport_attempt += 1;
+                let send = request.body(body.clone()).send();
+                match send_awaiting_headers(send, effective_deadline).await {
+                    Ok(response) => break Ok(response),
+                    Err(SendError::FirstByteTimeout) => {
+                        break Err(ProxyError::Timeout(format!(
+                            "流式响应首包超时: {}s（上游未返回响应头）",
+                            send_timeout.as_secs()
+                        )));
                     }
-                    Err(error) => return Err(map_reqwest_send_error(error)),
+                    Err(SendError::Transport(error)) => {
+                        // 截止时间已过就不再重试，保留原始连接错误
+                        let deadline_passed =
+                            effective_deadline.is_some_and(|at| at <= tokio::time::Instant::now());
+                        let candidate = if !candidate_attempted
+                            && !deadline_passed
+                            && is_stale_system_proxy_refusal(&error, url)
+                        {
+                            candidate_attempted = true;
+                            crate::proxy::http_client::system_proxy_candidate()
+                        } else {
+                            None
+                        };
+                        match candidate {
+                            Some((fresh, seen_generation)) => {
+                                client = fresh;
+                                candidate_generation = Some(seen_generation);
+                            }
+                            None if !deadline_passed
+                                && should_retry_copilot_connect_error(
+                                    is_copilot,
+                                    error.is_connect(),
+                                    transport_attempt,
+                                    self.max_attempts,
+                                ) =>
+                            {
+                                let delay = copilot_connect_retry_delay(transport_attempt);
+                                log::warn!(
+                                    "[Copilot] Upstream connection attempt {transport_attempt}/{} failed: {}; retrying in {}ms",
+                                    self.max_attempts,
+                                    error.without_url(),
+                                    delay.as_millis()
+                                );
+                                if let Some(at) = effective_deadline {
+                                    tokio::time::timeout_at(at, tokio::time::sleep(delay))
+                                        .await
+                                        .map_err(|_| {
+                                            ProxyError::Timeout(
+                                                "Upstream response header deadline elapsed".into(),
+                                            )
+                                        })?;
+                                } else {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                transport_attempt += 1;
+                            }
+                            None => break Err(map_reqwest_send_error(error)),
+                        }
+                    }
                 }
             };
-            ProxyResponse::Reqwest(reqwest_resp)
+            let response = response?;
+            if let Some(seen_generation) = candidate_generation {
+                crate::proxy::http_client::adopt_system_proxy_candidate(client, seen_generation);
+            }
+            ProxyResponse::Reqwest(response)
         } else {
             // HTTP 代理或直连：走 hyper raw write（保持 header 大小写）
             // 如果有 HTTP 代理，hyper_client 会用 CONNECT 隧道穿过代理
@@ -161,4 +192,38 @@ impl RequestForwarder {
             }
         })
     }
+}
+
+/// pooled reqwest 路径一次发送没拿到响应头
+enum SendError {
+    /// 流式请求在首包截止时间内没等到响应头
+    FirstByteTimeout,
+    /// 传输失败。保留 reqwest 原始错误，调用方据此判断要不要换客户端重试
+    Transport(reqwest::Error),
+}
+
+/// 发送请求，只等响应头；响应体交给 response_processor 的首包/静默期超时控制
+async fn send_awaiting_headers(
+    send: impl std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+    header_deadline: Option<tokio::time::Instant>,
+) -> Result<reqwest::Response, SendError> {
+    let response = match header_deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, send)
+            .await
+            .map_err(|_| SendError::FirstByteTimeout)?,
+        None => send.await,
+    };
+    response.map_err(SendError::Transport)
+}
+
+/// 连接失败是否值得换一个按当前系统代理状态新建的客户端重试
+///
+/// 系统代理在运行期退出或换端口后，按旧状态构建的客户端往旧端口建连接，会立刻被拒。
+/// 其余连不上的原因（超时、DNS、TLS、被防火墙拦截）换个客户端也一样，重试只会把
+/// failover 前的等待拖长。本机上游走的是直连客户端，与系统代理无关。
+pub(super) fn is_stale_system_proxy_refusal(error: &reqwest::Error, url: &str) -> bool {
+    use crate::proxy::error::{classify_reqwest_error, NetworkErrorKind};
+
+    classify_reqwest_error(error) == NetworkErrorKind::Refused
+        && !crate::proxy::http_client::is_loopback_url(url)
 }

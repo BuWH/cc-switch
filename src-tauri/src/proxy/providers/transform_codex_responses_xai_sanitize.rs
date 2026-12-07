@@ -2228,6 +2228,8 @@ mod tests {
                 let stream = create_xai_native_responses_sse_stream(
                     futures::stream::iter([Ok::<_, std::io::Error>(bytes)]),
                     restore_map.clone(),
+                    true,
+                    false,
                 );
                 let chunks: Vec<_> = stream.collect().await;
                 let text = chunks

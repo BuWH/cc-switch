@@ -3932,6 +3932,8 @@ mod tests {
                             &state,
                             None,
                             restore_map,
+                            true,
+                            false,
                         )
                         .await
                     }
@@ -4106,6 +4108,8 @@ mod tests {
             &state,
             None,
             restore_map,
+            true,
+            false,
         )
         .await
         .unwrap();

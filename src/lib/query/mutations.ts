@@ -28,6 +28,7 @@ import {
 import { GROKBUILD_OFFICIAL_PROVIDER_ID } from "@/utils/providerCapabilities";
 import { appHas } from "@/config/appSpecs";
 import { qoderEdition } from "@/config/qoder";
+import { workbuddyEdition } from "@/config/workbuddy";
 
 export const useAddProviderMutation = (appId: AppId) => {
   const queryClient = useQueryClient();
@@ -196,7 +197,7 @@ export const useAddProviderMutation = (appId: AppId) => {
       if (appHas(appId, "piFamily")) {
         await invalidatePiProviderCaches(queryClient, appId);
       } else if (appId === "agy") {
-        await invalidateAgyLoginCaches(queryClient);
+        await invalidateAgyLoginCaches(queryClient, { awaitQuota: false });
       } else if (
         appId === "claude" &&
         (variables.category === "official" ||
@@ -283,7 +284,7 @@ export const useUpdateProviderMutation = (appId: AppId) => {
       if (appHas(appId, "piFamily")) {
         await invalidatePiProviderCaches(queryClient, appId);
       } else if (appId === "agy") {
-        await invalidateAgyLoginCaches(queryClient);
+        await invalidateAgyLoginCaches(queryClient, { awaitQuota: false });
       } else if (appId === "kimi" || appId === "qoder") {
         // 默认模型可能在 Kimi Code / Qoder 里改过：失败时也重读，页面上的「默认」才跟得上
         await queryClient.invalidateQueries({
@@ -557,12 +558,16 @@ export const useSaveSettingsMutation = () => {
       // 保存前的版本要在保存前从缓存里取：没选版本时改界面语言也会换版本
       const previous = queryClient.getQueryData<Settings>(["settings"]);
       await settingsApi.save(settings);
-      return (
-        qoderEdition(previous, i18n.language) !==
-        qoderEdition(settings, i18n.language)
-      );
+      return {
+        qoderEditionChanged:
+          qoderEdition(previous, i18n.language) !==
+          qoderEdition(settings, i18n.language),
+        workbuddyEditionChanged:
+          workbuddyEdition(previous, i18n.language) !==
+          workbuddyEdition(settings, i18n.language),
+      };
     },
-    onSuccess: async (qoderEditionChanged) => {
+    onSuccess: async ({ qoderEditionChanged, workbuddyEditionChanged }) => {
       await queryClient.invalidateQueries({ queryKey: ["settings"] });
       await queryClient.invalidateQueries({
         queryKey: ["opencode", "runtime-models"],
@@ -571,6 +576,11 @@ export const useSaveSettingsMutation = () => {
       if (qoderEditionChanged) {
         await queryClient.invalidateQueries({
           queryKey: ["providers", "qoder"],
+        });
+      }
+      if (workbuddyEditionChanged) {
+        await queryClient.invalidateQueries({
+          queryKey: ["providers", "workbuddy"],
         });
       }
     },

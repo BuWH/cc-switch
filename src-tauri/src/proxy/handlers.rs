@@ -4014,10 +4014,14 @@ mod tests {
                             upstream,
                             &ctx,
                             &state,
+                            true,
                             None,
                             restore_map,
-                            true,
-                            false,
+                            super::NativeResponsesRewriteOptions {
+                                restore_namespaces: true,
+                                xai_sanitize: true,
+                                grokbuild_compat: false,
+                            },
                         )
                         .await
                     }
@@ -4190,10 +4194,14 @@ mod tests {
             upstream,
             &ctx,
             &state,
+            false,
             None,
             restore_map,
-            true,
-            false,
+            super::NativeResponsesRewriteOptions {
+                restore_namespaces: true,
+                xai_sanitize: true,
+                grokbuild_compat: false,
+            },
         )
         .await
         .unwrap();

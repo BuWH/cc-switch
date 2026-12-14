@@ -2291,6 +2291,7 @@ mod tests {
                     futures::stream::iter([Ok::<_, std::io::Error>(bytes)]),
                     restore_map.clone(),
                     true,
+                    true,
                     false,
                 );
                 let chunks: Vec<_> = stream.collect().await;

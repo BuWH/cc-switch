@@ -1877,6 +1877,7 @@ fn generated_catalog_repairs_stale_template_missing_reasoning_summary_support() 
         default_reasoning_level: None,
         fast: None,
         lite: None,
+        tool_mode: None,
     }];
 
     let catalog = codex_model_catalog_from_specs(

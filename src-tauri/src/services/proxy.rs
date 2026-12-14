@@ -37,6 +37,7 @@ pub(crate) struct WeakProxyService {
     app_handle: Weak<RwLock<Option<tauri::AppHandle>>>,
     app_state: Weak<OnceLock<WeakAppState>>,
     switch_locks: SwitchLockManager,
+    codex_remote: Weak<super::codex_remote_control::CodexRemoteMonitor>,
 }
 
 impl WeakProxyService {
@@ -47,6 +48,7 @@ impl WeakProxyService {
             app_handle: self.app_handle.upgrade()?,
             app_state: self.app_state.upgrade()?,
             switch_locks: self.switch_locks.clone(),
+            codex_remote: self.codex_remote.upgrade()?,
         })
     }
 }
@@ -82,16 +84,20 @@ impl ProxyService {
         let _ = self.app_state.set(WeakAppState::from_state(state));
     }
 
-    fn headless_app_state_handle(&self) -> Option<HeadlessAppStateHandle> {
-        let weak_state = self.app_state.get()?.clone();
-        let weak_proxy = WeakProxyService {
+    fn downgrade(&self) -> WeakProxyService {
+        WeakProxyService {
             db: Arc::downgrade(&self.db),
             server: Arc::downgrade(&self.server),
             app_handle: Arc::downgrade(&self.app_handle),
             app_state: Arc::downgrade(&self.app_state),
             switch_locks: self.switch_locks.clone(),
-        };
-        Some(HeadlessAppStateHandle::new(weak_state, weak_proxy))
+            codex_remote: Arc::downgrade(&self.codex_remote),
+        }
+    }
+
+    fn headless_app_state_handle(&self) -> Option<HeadlessAppStateHandle> {
+        let weak_state = self.app_state.get()?.clone();
+        Some(HeadlessAppStateHandle::new(weak_state, self.downgrade()))
     }
 
     /// 设置 AppHandle（在应用初始化时调用）
@@ -703,6 +709,18 @@ impl ProxyService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_service_upgrade_preserves_remote_monitor_without_retaining_service() {
+        let service = ProxyService::new(Arc::new(Database::memory().unwrap()));
+        let weak = service.downgrade();
+        let upgraded = weak.upgrade().unwrap();
+        assert!(Arc::ptr_eq(&service.codex_remote, &upgraded.codex_remote));
+        drop(upgraded);
+        drop(service);
+        assert!(weak.upgrade().is_none());
+    }
+
     async fn seed_distinct_app_proxy_configs(db: &Database) -> Vec<Value> {
         let mut configs = Vec::new();
         for (app, retries) in [
